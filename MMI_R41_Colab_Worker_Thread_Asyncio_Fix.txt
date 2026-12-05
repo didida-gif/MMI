@@ -12,8 +12,9 @@
 # ============================================================
 # Colab 使用方法：
 # 1) 在 Colab → Secrets 添加：
-#    TELEGRAM_BOT_TOKEN、SETLIVE_API_KEY、GROQ_API_KEY（必需）
+#    TELEGRAM_BOT_TOKEN、GROQ_API_KEY（必需）；SetLive REST API 已禁用，无需配置 SETLIVE_API_KEY
 #    GEMINI_API_KEY（建议配置；仅用于视频理解优先模型，不影响文字/图片/语音模型）
+#    MMI_DRIVE_SYNC_URL、MMI_DRIVE_SYNC_TOKEN（配置后使用 Apps Script 同步 Drive，Colab 不再 drive.mount）
 # 2) Groq 控制台创建 API Key：https://console.groq.com/keys
 #    文字聊天默认使用 openai/gpt-oss-20b，备用 openai/gpt-oss-120b。
 #    Groq API 可能按实际用量收费，额度/价格以账户控制台为准。
@@ -34,6 +35,8 @@
 import sys
 import importlib.util
 import copy
+import base64
+import mimetypes
 from collections import OrderedDict
 
 # Dependencies are checked, never silently upgraded at runtime. Pin/install them
@@ -200,6 +203,17 @@ SETLIVE_API_KEY = get_secret("SETLIVE_API_KEY")
 GROQ_API_KEY = get_secret("GROQ_API_KEY")       # 主文字 AI / 图片 / GIF / 语音保持原样
 GEMINI_API_KEY = get_secret("GEMINI_API_KEY")   # 仅供视频理解使用；可选但建议配置
 
+# Optional Colab Drive bridge. When both values are configured, MMI does NOT
+# call drive.mount(); it restores/syncs its data through the user's own Apps
+# Script web app. This removes repeated Colab Drive mount prompts on new VMs.
+MMI_DRIVE_SYNC_URL = get_secret("MMI_DRIVE_SYNC_URL")
+MMI_DRIVE_SYNC_TOKEN = get_secret("MMI_DRIVE_SYNC_TOKEN")
+if bool(MMI_DRIVE_SYNC_URL) != bool(MMI_DRIVE_SYNC_TOKEN):
+    raise RuntimeError(
+        "MMI Drive bridge requires BOTH MMI_DRIVE_SYNC_URL and MMI_DRIVE_SYNC_TOKEN in Colab Secrets."
+    )
+MMI_REMOTE_DRIVE_ENABLED = bool(MMI_DRIVE_SYNC_URL and MMI_DRIVE_SYNC_TOKEN)
+
 # Gemini 仅接管普通视频理解，不触碰 Groq 文字聊天、静态图片或语音模型。
 GEMINI_VIDEO_CLIENT = None
 GEMINI_VIDEO_MODEL = "gemini-3.8-flash"
@@ -226,17 +240,20 @@ else:
     _google_genai = None
     _google_genai_types = None
 
+# R41 HTML-only market mode: no SetLive REST API requests are permitted.
+# The public SetLive HTML pages are the sole online source for market-price refreshes.
+ENABLE_SETLIVE_REST_API = False
+
 print("🔐 MMI Secrets 检查")
 print("Groq API Key:", "OK" if GROQ_API_KEY else "MISSING")
 print("Gemini Video API Key (optional):", "OK" if GEMINI_API_KEY else "NOT SET - video will use Groq key-frame fallback")
 print("Telegram Bot Token:", "OK" if TELEGRAM_TOKEN else "MISSING")
-print("Market Data API Key:", "OK" if SETLIVE_API_KEY else "MISSING")
+print("SetLive REST API:", "DISABLED - HTML crawler only")
 
 missing_secrets = [
     name for name, value in (
         ("GROQ_API_KEY", GROQ_API_KEY),
         ("TELEGRAM_BOT_TOKEN", TELEGRAM_TOKEN),
-        ("SETLIVE_API_KEY", SETLIVE_API_KEY),
     ) if not value
 ]
 MMI_SELF_TEST_MODE = os.environ.get("MMI_SELF_TEST", "0").strip().lower() in {"1", "true", "yes", "on"}
@@ -257,7 +274,7 @@ API_HEADERS = {
     "User-Agent": "MMI-TelegramBot/1.0"
 }
 TZ = ZoneInfo("Asia/Yangon")
-# SetLive Free 保护：SetLive API 仅由后台每日采集器调用；Telegram 用户请求只读取本地缓存。
+# HTML-only 模式：SetLive REST API 已禁用；市场行情由每 2 小时公共 HTML 抓取同步到本地缓存。
 # 官方 API 文档的 Free 月额度页面存在 500 / 5,000 两种显示；按较低的 500 估算，
 # 本机器人自身再保守限制为每月最多 400 次，保留至少 100 次缓冲。
 SETLIVE_MONTHLY_SAFETY_CAP = 400
@@ -291,7 +308,7 @@ VIDEO_FRAME_MAX_SIDE = 640
 VIDEO_FRAME_JPEG_QUALITY = 65
 
 
-MMI_BUILD_ID = "MMI_R41_DEDICATED_COLAB_WORKER_LOOP_20261204"
+MMI_BUILD_ID = "MMI_R41_HTML_2H_NO_REST_20261205"
 print("MMI Build:", MMI_BUILD_ID)
 
 # ---------------------------
@@ -302,7 +319,16 @@ DRIVE_PERSISTENT = False
 MMI_ALLOW_LOCAL_SETLIVE_PERSISTENCE = os.environ.get(
     "MMI_ALLOW_LOCAL_SETLIVE_PERSISTENCE", "0"
 ).strip().lower() in {"1", "true", "yes", "on"}
-if IN_COLAB and drive is not None:
+if MMI_REMOTE_DRIVE_ENABLED:
+    # Runtime-local working directory. Durable copies live in the existing
+    # My Drive/MMI_Myanmar_Market_Intelligence folder via Apps Script.
+    DATA_DIR = Path(os.environ.get("MMI_DATA_DIR", "/content/mmi_data" if IN_COLAB else str(Path.home() / ".mmi_data")))
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    DRIVE_PERSISTENT = False  # enabled only after remote folder validation/restore
+    logger.info("MMI Drive bridge configured; Colab Drive will NOT be mounted")
+elif IN_COLAB and drive is not None:
+    # Backward-compatible legacy path. This branch is used only when the bridge
+    # URL/token have not been configured in Colab Secrets.
     try:
         if not os.path.isdir("/content/drive/MyDrive"):
             drive.mount("/content/drive")
@@ -311,7 +337,7 @@ if IN_COLAB and drive is not None:
         DRIVE_PERSISTENT = os.path.isdir("/content/drive/MyDrive")
         if not DRIVE_PERSISTENT:
             raise RuntimeError("Google Drive MyDrive path is not available")
-        logger.info("Google Drive persistence enabled for MMI")
+        logger.info("Legacy Google Drive mount persistence enabled for MMI")
     except Exception as exc:
         DRIVE_PERSISTENT = False
         DATA_DIR = Path(os.environ.get("MMI_DATA_DIR", "/content/mmi_data"))
@@ -339,7 +365,7 @@ PROMO_FILE_ID_FILE = DATA_DIR / "telegram_promo_file_id.json"
 VIDEO_MODEL_STATE_FILE = DATA_DIR / "video_model_state.json"
 
 
-# SetLive 原始网页 HTML 每日定时爬虫解析（外部网络抓取 + 本地 HTML 叠加 + 离线自测基线）。
+# SetLive 原始网页 HTML 每 2 小时定时爬虫解析（仅公共 HTML，无 REST API）。
 # 支持 9 地区燃油、缅甸黄金、国际黄金及 USD/MMK HTML，直接通过正则提取 JSON 并热同步到本地缓存。
 ENABLE_SETLIVE_HTML_WEB_FETCH = os.environ.get("MMI_ENABLE_HTML_WEB_FETCH", "1").strip().lower() in {"1", "true", "yes", "on"}
 SETLIVE_WEB_BASE = "https://setlive.myanmarnode.com"
@@ -376,7 +402,7 @@ SETLIVE_HTML_HEADERS = {
 }
 SOURCE_HTML_INPUT_DIR = DATA_DIR / "setlive_user_html_sources"
 SOURCE_HTML_IMPORT_STATE_FILE = DATA_DIR / "user_html_source_import_state.json"
-SOURCE_HTML_IMPORT_INTERVAL_SECONDS = 24 * 60 * 60
+SOURCE_HTML_IMPORT_INTERVAL_SECONDS = 2 * 60 * 60  # 每隔 2 小时抓取 HTML 并同步缓存
 SOURCE_HTML_REQUIRED_REGIONS = frozenset({
     "yangon", "mandalay", "nay-pyi-taw", "bago", "ayeyarwady",
     "mon", "sagaing", "magway", "shan",
@@ -397,6 +423,233 @@ CACHE_LOCK = threading.RLock()
 SETLIVE_REQUEST_LOCK = threading.Lock()
 SETLIVE_USAGE_LOCK = threading.RLock()
 SETLIVE_COLLECTOR_GUARD = threading.local()
+
+
+# ============================================================
+# MMI R41 Google Drive Bridge (Apps Script; no drive.mount in bridge mode)
+# ============================================================
+MMI_DRIVE_SYNC_INTERVAL_SECONDS = 60
+MMI_DRIVE_SYNC_CONNECT_TIMEOUT = 12
+MMI_DRIVE_SYNC_READ_TIMEOUT = 60
+MMI_DRIVE_SYNC_MAX_FILE_BYTES = 8 * 1024 * 1024
+MMI_DRIVE_SYNC_MAX_FILES = 500
+_REMOTE_DRIVE_SYNC_LOCK = threading.RLock()
+_REMOTE_DRIVE_LAST_SYNCED = {}
+_REMOTE_DRIVE_KNOWN_PATHS = set()
+_REMOTE_DRIVE_LAST_SUCCESS_AT = 0.0
+_REMOTE_DRIVE_LAST_ERROR = None
+
+
+def _mmi_drive_relative_path(path):
+    """Return a safe path relative to DATA_DIR; reject traversal/outside paths."""
+    try:
+        path = Path(path).resolve()
+        root = DATA_DIR.resolve()
+        relative = path.relative_to(root)
+        parts = relative.parts
+        if not parts or any(part in {"", ".", ".."} for part in parts):
+            return None
+        if any(part.endswith(".tmp") for part in parts):
+            return None
+        return "/".join(parts)
+    except Exception:
+        return None
+
+
+def _mmi_drive_api(action, **payload):
+    """Call the authenticated Apps Script bridge without exposing its token."""
+    if not MMI_REMOTE_DRIVE_ENABLED:
+        raise RuntimeError("MMI Drive bridge is not configured")
+    request_payload = {"token": MMI_DRIVE_SYNC_TOKEN, "action": str(action)}
+    request_payload.update(payload)
+    response = requests.post(
+        MMI_DRIVE_SYNC_URL,
+        json=request_payload,
+        timeout=(MMI_DRIVE_SYNC_CONNECT_TIMEOUT, MMI_DRIVE_SYNC_READ_TIMEOUT),
+        allow_redirects=True,
+    )
+    response.raise_for_status()
+    try:
+        result = response.json()
+    except Exception as exc:
+        raise RuntimeError(
+            "Drive bridge returned a non-JSON response. Check the deployed /exec URL and anonymous web-app access."
+        ) from exc
+    if not isinstance(result, dict) or not result.get("ok"):
+        message = result.get("error", "unknown bridge error") if isinstance(result, dict) else "invalid response"
+        raise RuntimeError(f"Drive bridge {action} failed: {str(message)[:300]}")
+    return result
+
+
+def _mmi_drive_atomic_write(path, data):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_suffix(path.suffix + ".bridge.tmp")
+    with temp.open("wb") as handle:
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+    temp.replace(path)
+
+
+def _mmi_drive_upload_file(path):
+    """Immediately persist one file; used synchronously for the SetLive quota ledger."""
+    global _REMOTE_DRIVE_LAST_SUCCESS_AT, _REMOTE_DRIVE_LAST_ERROR, DRIVE_PERSISTENT
+    path = Path(path)
+    relative = _mmi_drive_relative_path(path)
+    if not relative or not path.is_file():
+        raise RuntimeError(f"Drive bridge refused an unsafe/missing local path: {path}")
+    size = path.stat().st_size
+    if size > MMI_DRIVE_SYNC_MAX_FILE_BYTES:
+        raise RuntimeError(
+            f"Drive bridge file is too large ({size} bytes > {MMI_DRIVE_SYNC_MAX_FILE_BYTES}): {relative}"
+        )
+    raw = path.read_bytes()
+    mime_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+    result = _mmi_drive_api(
+        "put",
+        path=relative,
+        mimeType=mime_type,
+        data=base64.b64encode(raw).decode("ascii"),
+    )
+    stat = path.stat()
+    signature = (int(getattr(stat, "st_mtime_ns", stat.st_mtime * 1_000_000_000)), int(stat.st_size))
+    with _REMOTE_DRIVE_SYNC_LOCK:
+        _REMOTE_DRIVE_LAST_SYNCED[relative] = signature
+        _REMOTE_DRIVE_KNOWN_PATHS.add(relative)
+        _REMOTE_DRIVE_LAST_SUCCESS_AT = time.time()
+        _REMOTE_DRIVE_LAST_ERROR = None
+    DRIVE_PERSISTENT = True
+    return result
+
+
+def _mmi_drive_restore():
+    """Restore existing Drive folder files to local cache before JSON is loaded."""
+    global DRIVE_PERSISTENT, _REMOTE_DRIVE_LAST_SUCCESS_AT, _REMOTE_DRIVE_LAST_ERROR
+    if not MMI_REMOTE_DRIVE_ENABLED:
+        return False
+    try:
+        listing = _mmi_drive_api("list")
+        remote_files = listing.get("files", [])
+        if not isinstance(remote_files, list) or len(remote_files) > MMI_DRIVE_SYNC_MAX_FILES:
+            raise RuntimeError("Drive bridge listing is invalid or exceeds the safety limit")
+        known = set()
+        restored = 0
+        total_bytes = 0
+        for item in remote_files:
+            if not isinstance(item, dict):
+                continue
+            relative = str(item.get("path", ""))
+            parts = relative.split("/")
+            if not relative or relative.startswith("/") or any(p in {"", ".", ".."} for p in parts):
+                raise RuntimeError(f"Drive bridge returned an unsafe path: {relative[:120]}")
+            if any(p.endswith(".tmp") for p in parts):
+                continue
+            known.add(relative)
+            local_path = DATA_DIR.joinpath(*parts)
+            if local_path.exists():
+                # Preserve same-runtime local data. It will be uploaded on the
+                # first sync pass rather than overwriting it with an older copy.
+                continue
+            size_hint = int(item.get("size", 0) or 0)
+            if size_hint > MMI_DRIVE_SYNC_MAX_FILE_BYTES:
+                # Oversized non-ledger assets (e.g. original artwork) are skipped
+                # rather than preventing restoration of the market cache and budget.
+                logger.warning("Skipping oversized Drive asset during restore: %s (%s bytes)", relative, size_hint)
+                continue
+            downloaded = _mmi_drive_api("get", path=relative)
+            encoded = downloaded.get("data", "")
+            raw = base64.b64decode(encoded, validate=True)
+            if len(raw) > MMI_DRIVE_SYNC_MAX_FILE_BYTES:
+                logger.warning("Skipping oversized downloaded Drive asset: %s", relative)
+                continue
+            total_bytes += len(raw)
+            if total_bytes > 30 * 1024 * 1024:
+                raise RuntimeError("Drive restore exceeds the 30 MB startup safety limit")
+            _mmi_drive_atomic_write(local_path, raw)
+            stat = local_path.stat()
+            signature = (int(getattr(stat, "st_mtime_ns", stat.st_mtime * 1_000_000_000)), int(stat.st_size))
+            with _REMOTE_DRIVE_SYNC_LOCK:
+                _REMOTE_DRIVE_LAST_SYNCED[relative] = signature
+            restored += 1
+        with _REMOTE_DRIVE_SYNC_LOCK:
+            _REMOTE_DRIVE_KNOWN_PATHS.update(known)
+            _REMOTE_DRIVE_LAST_SUCCESS_AT = time.time()
+            _REMOTE_DRIVE_LAST_ERROR = None
+        DRIVE_PERSISTENT = True
+        logger.info(
+            "MMI Drive bridge ready | remote_files=%s | restored=%s | restored_bytes=%s | folder=%s",
+            len(known), restored, total_bytes, listing.get("folderName", "MMI_Myanmar_Market_Intelligence")
+        )
+        return True
+    except Exception as exc:
+        DRIVE_PERSISTENT = False
+        _REMOTE_DRIVE_LAST_ERROR = f"{type(exc).__name__}: {str(exc)[:350]}"
+        logger.exception("MMI Drive bridge restore failed; SetLive collection remains fail-closed")
+        return False
+
+
+def _mmi_drive_sync_once(force=False):
+    """Upload changed local data files; skip temporary files and unchanged bytes."""
+    global _REMOTE_DRIVE_LAST_SUCCESS_AT, _REMOTE_DRIVE_LAST_ERROR
+    if not MMI_REMOTE_DRIVE_ENABLED:
+        return 0
+    uploaded = 0
+    with _REMOTE_DRIVE_SYNC_LOCK:
+        files = sorted(p for p in DATA_DIR.rglob("*") if p.is_file())
+        for path in files:
+            relative = _mmi_drive_relative_path(path)
+            if not relative:
+                continue
+            stat = path.stat()
+            signature = (int(getattr(stat, "st_mtime_ns", stat.st_mtime * 1_000_000_000)), int(stat.st_size))
+            if not force and _REMOTE_DRIVE_LAST_SYNCED.get(relative) == signature:
+                continue
+            if stat.st_size > MMI_DRIVE_SYNC_MAX_FILE_BYTES:
+                logger.warning("Skipping oversized local Drive-sync asset: %s (%s bytes)", relative, stat.st_size)
+                continue
+            _mmi_drive_upload_file(path)
+            uploaded += 1
+        _REMOTE_DRIVE_LAST_SUCCESS_AT = time.time()
+        _REMOTE_DRIVE_LAST_ERROR = None
+    if uploaded:
+        logger.info("MMI Drive bridge synced %s changed file(s)", uploaded)
+    return uploaded
+
+
+async def mmi_drive_sync_loop():
+    """Periodic local-first persistence; the event loop never waits on Drive I/O."""
+    if not MMI_REMOTE_DRIVE_ENABLED:
+        return
+    while True:
+        try:
+            await asyncio.to_thread(_mmi_drive_sync_once, False)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            global _REMOTE_DRIVE_LAST_ERROR
+            _REMOTE_DRIVE_LAST_ERROR = f"{type(exc).__name__}: {str(exc)[:300]}"
+            logger.warning("MMI Drive background sync failed; local files retained for retry: %s", _REMOTE_DRIVE_LAST_ERROR)
+        await asyncio.sleep(MMI_DRIVE_SYNC_INTERVAL_SECONDS)
+
+
+def mmi_drive_sync_status():
+    """Safe status command; never prints the bridge URL token or API secrets."""
+    with _REMOTE_DRIVE_SYNC_LOCK:
+        result = {
+            "bridge_configured": bool(MMI_REMOTE_DRIVE_ENABLED),
+            "drive_persistent": bool(DRIVE_PERSISTENT),
+            "last_success_local_time": (
+                datetime.fromtimestamp(_REMOTE_DRIVE_LAST_SUCCESS_AT, timezone.utc).astimezone(TZ).isoformat()
+                if _REMOTE_DRIVE_LAST_SUCCESS_AT else None
+            ),
+            "known_remote_files": len(_REMOTE_DRIVE_KNOWN_PATHS),
+            "last_error": _REMOTE_DRIVE_LAST_ERROR,
+        }
+    print("MMI Drive 同步状态：")
+    for key, value in result.items():
+        print(f"{key}: {value}")
+    return result
 
 
 def read_json(path, default):
@@ -515,6 +768,12 @@ PROMO_FILE_ID = _MMI_REEXEC_STATE.get("promo_file_id")
 _PROMO_FILE_SIGNATURE = _MMI_REEXEC_STATE.get("promo_file_signature")
 _PROMO_STATE_LOCK = _MMI_REEXEC_STATE.get("promo_state_lock") or threading.RLock()
 
+# Restore remote durable files before market cache, profiles and monthly quota are loaded.
+# If the bridge is unavailable, local chat may still start, but SetLive REST collection
+# stays disabled by DRIVE_PERSISTENT=False until a healthy restore has succeeded.
+if MMI_REMOTE_DRIVE_ENABLED:
+    _mmi_drive_restore()
+
 with CACHE_LOCK:
     _previous_cache = _MMI_REEXEC_STATE.get("cache")
     CACHE = _previous_cache if isinstance(_previous_cache, dict) else read_json(CACHE_FILE, {})
@@ -595,6 +854,13 @@ def save_profile(user_id=None):
         snapshot = copy.deepcopy(PROFILES)
         snapshot_version = _PROFILE_MUTATION_VERSION
     ok = write_json(PROFILE_FILE, snapshot)
+    if ok and MMI_REMOTE_DRIVE_ENABLED:
+        try:
+            # Profile/history updates are remote-durable before the dirty flag clears.
+            _mmi_drive_upload_file(PROFILE_FILE)
+        except Exception as exc:
+            ok = False
+            logger.warning("Profile local save succeeded but Drive bridge upload failed; retaining dirty state: %s", exc)
     now = time.time()
     with PROFILE_LOCK:
         with _PROFILE_FLUSH_LOCK:
@@ -816,6 +1082,10 @@ def _write_setlive_usage_locked(usage):
             handle.flush()
             os.fsync(handle.fileno())
         temp.replace(SETLIVE_USAGE_FILE)
+        if MMI_REMOTE_DRIVE_ENABLED:
+            # Fail closed: if the remote monthly ledger cannot be saved, the caller
+            # receives an exception and the SetLive HTTP request is never issued.
+            _mmi_drive_upload_file(SETLIVE_USAGE_FILE)
     except Exception as exc:
         try:
             temp.unlink(missing_ok=True)
@@ -923,7 +1193,13 @@ def _setlive_budget_block_reason(usage):
 
 
 def _api_get(path, params=None):
-    """唯一允许携带 SetLive API Key 的网络出口；严格限制端点、月预算和请求节奏。"""
+    """HTML-only build: hard block every SetLive REST API request."""
+    if not ENABLE_SETLIVE_REST_API:
+        raise RuntimeError(
+            "SetLive REST API is disabled in this HTML-only build; "
+            "the scheduled background collector is not registered; "
+            "Telegram/AI handlers must read the local HTML-synced cache only."
+        )
     if not getattr(SETLIVE_COLLECTOR_GUARD, "active", False):
         raise RuntimeError("SetLive HTTP is restricted to the scheduled background collector; Telegram user/model/API handlers are cache-only.")
     if path not in SETLIVE_ALLOWED_PATHS:
@@ -1423,16 +1699,20 @@ def _fetch_html_page_text(session, url):
 
 
 def _fetch_setlive_web_html_sources():
-    """Crawl SetLive public HTML pages (9 petrol regions + gold + learn/index + optional currencies)."""
+    """抓取 SetLive 公共 HTML：9 个燃油地区 + 黄金 + Learn/index + 完整货币表。"""
     petrol_rows = {}
     nonfuel_rows = []
     errors = []
     attempted = 0
     succeeded = 0
+    currency_attempted = 0
+    currency_succeeded = 0
+    currency_quotes_found = 0
+    currency_errors = []
 
     session = requests.Session()
     try:
-        # 1) 9 regional petrol HTML pages
+        # 1) 9 个燃油地区 HTML 页面
         for index, (code, url) in enumerate(SETLIVE_HTML_PETROL_URLS.items()):
             if index > 0 and SETLIVE_HTML_FETCH_GAP_SECONDS > 0:
                 time.sleep(SETLIVE_HTML_FETCH_GAP_SECONDS)
@@ -1450,7 +1730,7 @@ def _fetch_setlive_web_html_sources():
                 errors.append(f"{code} ({url}): {str(exc)[:140]}")
                 logger.warning("SetLive petrol HTML scrape failed for %s: %s", url, str(exc)[:180])
 
-        # 2) Myanmar gold HTML page
+        # 2) 缅甸黄金 HTML 页面
         if SETLIVE_HTML_FETCH_GAP_SECONDS > 0:
             time.sleep(SETLIVE_HTML_FETCH_GAP_SECONDS)
         attempted += 1
@@ -1466,7 +1746,7 @@ def _fetch_setlive_web_html_sources():
             errors.append(f"gold ({SETLIVE_HTML_GOLD_URL}): {str(exc)[:140]}")
             logger.warning("SetLive gold HTML scrape failed for %s: %s", SETLIVE_HTML_GOLD_URL, str(exc)[:180])
 
-        # 3) Learn/index HTML page (logical target counted once)
+        # 3) Learn/index HTML 页面（逻辑目标按一次统计）
         attempted += 1
         learn_loaded = False
         learn_errors = []
@@ -1491,26 +1771,38 @@ def _fetch_setlive_web_html_sources():
             errors.extend(learn_errors)
             logger.warning("SetLive learn/index HTML scrape failed across candidates: %s", "; ".join(learn_errors)[:240])
 
-        # 4) Optional: probe public FX overview / currencies page when not already scraped
-        #    Failure here is non-fatal (FX table still falls back to daily API collector).
+        # 4) 单独抓取完整 FX 表。该统计与燃油/黄金 11 个主页面分开，避免 11/11 掩盖汇率失败。
         for url in (*SETLIVE_HTML_CURRENCIES_URLS, f"{SETLIVE_WEB_BASE}/en/market-prices"):
             if url in loaded_urls:
                 continue
             if SETLIVE_HTML_FETCH_GAP_SECONDS > 0:
                 time.sleep(SETLIVE_HTML_FETCH_GAP_SECONDS)
+            currency_attempted += 1
             try:
                 html_text = _fetch_html_page_text(session, url)
                 row = _validate_nonfuel_market_page(
                     _extract_setlive_market_page_from_html(html_text, source_name=url)
                 )
-                if row.get("currencies") or row.get("usd"):
-                    row["source_kind"] = "live_web_html_scrape"
-                    nonfuel_rows.append(row)
-                    break
-            except Exception:
-                continue
+                currency_count = len(row.get("currencies") or []) + (1 if row.get("usd") else 0)
+                if currency_count < 2:
+                    raise ValueError(f"完整货币表不足 2 条，实际解析到 {currency_count} 条")
+                row["source_kind"] = "live_web_html_scrape"
+                nonfuel_rows.append(row)
+                currency_succeeded += 1
+                currency_quotes_found = max(currency_quotes_found, currency_count)
+                break
+            except Exception as exc:
+                message = f"FX ({url}): {str(exc)[:160]}"
+                currency_errors.append(message)
+                logger.warning("SetLive currency HTML scrape failed for %s: %s", url, str(exc)[:180])
     finally:
         session.close()
+
+    # Also count FX quotes found in a valid Learn/index row, in case that page itself
+    # already contains the complete currency table and the separate probe is skipped.
+    for market_row in nonfuel_rows:
+        row_currency_count = len(market_row.get("currencies") or []) + (1 if market_row.get("usd") else 0)
+        currency_quotes_found = max(currency_quotes_found, row_currency_count)
 
     return {
         "petrol_rows": petrol_rows,
@@ -1518,6 +1810,10 @@ def _fetch_setlive_web_html_sources():
         "web_pages_attempted": attempted,
         "web_pages_ok": succeeded,
         "web_page_errors": errors[:25],
+        "currency_pages_attempted": currency_attempted,
+        "currency_pages_ok": currency_succeeded,
+        "currency_quotes_found": currency_quotes_found,
+        "currency_page_errors": currency_errors[:10],
     }
 
 
@@ -1893,7 +2189,7 @@ def _sync_user_supplied_html_nonfuel_cache(web_nonfuel_rows=None):
     report["usd_source_scope"] = (
         "Full currencies from SetLive HTML"
         if report["currency_quotes"] >= 2
-        else "USD/MMK from SetLive HTML; full multi-currency table synced by API collector when needed"
+        else "HTML-only mode: multi-currency table not available from the current HTML scrape; no REST API fallback"
     )
     return report
 
@@ -1902,7 +2198,12 @@ def _sync_user_supplied_html_all_cache(allow_network=None):
     """Run live SetLive HTML scan (when enabled) + local/offline HTML fallback, and hot-sync CACHE."""
     if allow_network is None:
         allow_network = bool(ENABLE_SETLIVE_HTML_WEB_FETCH and not MMI_SELF_TEST_MODE)
-    web_result = {"petrol_rows": {}, "nonfuel_rows": [], "web_pages_attempted": 0, "web_pages_ok": 0, "web_page_errors": []}
+    web_result = {
+        "petrol_rows": {}, "nonfuel_rows": [],
+        "web_pages_attempted": 0, "web_pages_ok": 0, "web_page_errors": [],
+        "currency_pages_attempted": 0, "currency_pages_ok": 0,
+        "currency_quotes_found": 0, "currency_page_errors": [],
+    }
     if allow_network:
         try:
             web_result = _fetch_setlive_web_html_sources()
@@ -1919,6 +2220,10 @@ def _sync_user_supplied_html_all_cache(allow_network=None):
         "web_pages_attempted": web_result.get("web_pages_attempted", 0),
         "web_pages_ok": web_result.get("web_pages_ok", 0),
         "web_page_errors": web_result.get("web_page_errors", []),
+        "currency_pages_attempted": web_result.get("currency_pages_attempted", 0),
+        "currency_pages_ok": web_result.get("currency_pages_ok", 0),
+        "currency_quotes_found": web_result.get("currency_quotes_found", 0),
+        "currency_page_errors": web_result.get("currency_page_errors", []),
     }
 
 
@@ -1957,8 +2262,12 @@ def _run_user_html_source_import_if_due(force=False, allow_network=None):
             attempted = int(report.get("web_pages_attempted", 0) or 0)
             succeeded = int(report.get("web_pages_ok", 0) or 0)
             web_enabled = bool(report.get("web_fetch_enabled"))
+            currency_quotes = int(report.get("currency_quotes", 0) or 0)
             web_total_fail = web_enabled and attempted > 0 and succeeded == 0
-            web_partial_fail = web_enabled and attempted > 0 and 0 < succeeded < attempted
+            main_pages_partial = web_enabled and attempted > 0 and 0 < succeeded < attempted
+            live_currency_quotes = int(report.get("currency_quotes_found", 0) or 0)
+            fx_html_incomplete = web_enabled and live_currency_quotes < 2
+            web_partial_fail = bool(main_pages_partial or fx_html_incomplete)
 
             new_state = {
                 "last_import_at": now_ts,
@@ -1971,6 +2280,10 @@ def _run_user_html_source_import_if_due(force=False, allow_network=None):
                 "web_pages_attempted": attempted,
                 "web_pages_ok": succeeded,
                 "web_page_errors": report.get("web_page_errors", []),
+                "currency_pages_attempted": report.get("currency_pages_attempted", 0),
+                "currency_pages_ok": report.get("currency_pages_ok", 0),
+                "currency_page_errors": report.get("currency_page_errors", []),
+                "currency_quotes_found_by_page": report.get("currency_quotes_found", 0),
                 "source_fingerprint": report.get("source_fingerprint"),
                 "regions_read": report.get("regions_read", 0),
                 "regions_updated": report.get("regions_updated", 0),
@@ -1985,7 +2298,7 @@ def _run_user_html_source_import_if_due(force=False, allow_network=None):
                 "world_gold_quotes_from_html": report.get("world_gold_quotes", 0),
             }
             if web_total_fail or web_partial_fail:
-                # 全部失败或部分页面失败时，1 小时后自动重抓（不会空等 24 小时）
+                # 主页面部分失败或完整货币表没有抓到时，1 小时后自动重试；不走 REST API。
                 new_state["retry_after"] = now_ts + 3600
             if not write_json(SOURCE_HTML_IMPORT_STATE_FILE, new_state):
                 raise RuntimeError("每日原始 HTML 采集状态无法保存")
@@ -1994,8 +2307,11 @@ def _run_user_html_source_import_if_due(force=False, allow_network=None):
                 3600 if (web_total_fail or web_partial_fail) else SOURCE_HTML_IMPORT_INTERVAL_SECONDS
             )
             logger.info(
-                "SetLive HTML daily sync complete: web_ok=%s/%s regions=%s updated=%s unchanged=%s kept_newer=%s stale=%s",
+                "SetLive HTML sync complete: main_pages=%s/%s fx_pages=%s/%s fx_quotes=%s "
+                "regions=%s updated=%s unchanged=%s kept_newer=%s stale=%s REST_API=disabled",
                 succeeded, attempted,
+                report.get("currency_pages_ok", 0), report.get("currency_pages_attempted", 0),
+                currency_quotes,
                 report["regions_read"], report["regions_updated"], report["regions_unchanged"],
                 report["regions_kept_newer_cache"], len(report["stale_regions"]),
             )
@@ -2013,40 +2329,34 @@ def _run_user_html_source_import_if_due(force=False, allow_network=None):
 
 
 async def user_html_source_import_loop():
-    """Daily crawler + regex HTML parser + cache hot-sync loop (9 fuel regions, gold, world gold, USD/FX)."""
+    """每隔 2 小时抓取 SetLive 公共 HTML 并同步本地缓存；绝不调用 REST API。"""
     logger.info(
-        "SetLive HTML daily scraper/importer active (web_fetch=%s); scans 9 petrol + gold + world-gold + FX HTML every 24h and hot-syncs cache",
+        "SetLive HTML-only scraper active: interval=%ss (%.1f hours), web_fetch=%s, REST_API=disabled",
+        SOURCE_HTML_IMPORT_INTERVAL_SECONDS,
+        SOURCE_HTML_IMPORT_INTERVAL_SECONDS / 3600.0,
         ENABLE_SETLIVE_HTML_WEB_FETCH,
     )
     while True:
         try:
             result = await asyncio.to_thread(_run_user_html_source_import_if_due)
             if result.get("status") == "imported":
-                logger.info("Daily SetLive HTML cache hot-sync: %s", result)
-            wait = _source_import_wait_seconds(read_json(SOURCE_HTML_IMPORT_STATE_FILE, {}))
-            await asyncio.sleep(max(30, min(wait if wait > 0 else 3600, 3600)))
+                logger.info(
+                    "HTML cache hot-sync: currencies=%s, updated=%s, unchanged=%s, next=%ss",
+                    result.get("currency_quotes", 0),
+                    result.get("market_keys_updated", []),
+                    result.get("market_keys_unchanged", []),
+                    result.get("next_import_in_seconds", SOURCE_HTML_IMPORT_INTERVAL_SECONDS),
+                )
+            state = read_json(SOURCE_HTML_IMPORT_STATE_FILE, {})
+            wait = _source_import_wait_seconds(state)
+            sleep_for = wait if wait > 0 else SOURCE_HTML_IMPORT_INTERVAL_SECONDS
+            await asyncio.sleep(max(30, sleep_for))
         except asyncio.CancelledError:
             raise
         except Exception:
-            logger.exception("Daily SetLive HTML source import failed; retrying after safe backoff")
+            logger.exception("SetLive HTML source import failed; retrying after 1 hour (REST API remains disabled)")
             await asyncio.sleep(3600)
-    """Daily crawler + regex HTML parser + cache hot-sync loop (9 fuel regions, gold, world gold, USD)."""
-    logger.info(
-        "SetLive HTML daily scraper/importer active (web_fetch=%s); scans 9 petrol + gold + world-gold + USD HTML every 24h and hot-syncs cache",
-        ENABLE_SETLIVE_HTML_WEB_FETCH,
-    )
-    while True:
-        try:
-            result = await asyncio.to_thread(_run_user_html_source_import_if_due)
-            if result.get("status") == "imported":
-                logger.info("Daily SetLive HTML cache hot-sync: %s", result)
-            wait = _source_import_wait_seconds(read_json(SOURCE_HTML_IMPORT_STATE_FILE, {}))
-            await asyncio.sleep(max(30, min(wait if wait > 0 else 3600, 3600)))
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.exception("Daily SetLive HTML source import failed; retrying after safe backoff")
-            await asyncio.sleep(3600)
+
 
 def _fetch_market_snapshot(region_code):
     payload = _api_get("/market-prices", {"region": region_code})
@@ -3802,10 +4112,10 @@ async def menu_callback(query, choice, lang="zh", context=None):
             await edit_or_send(query, fail, main_keyboard(lang))
     elif choice == "about":
         about = {
-            "zh": ("ℹ️ MMI 数据说明\n\n数据服务：SetLive API\n报价来源：以接口实际返回字段为准；若 source=feed，上游来源未披露\n缓存：写入 Google Drive；普通用户点击行情/换算只读取缓存。\n免费额度保护：本机器人每月最多请求 400 次 REST API，任意两次 API 请求至少间隔 24 小时。\n\nFX：报价方买入 / 卖出\nGOLD：缅甸本地黄金报价\nXAU：国际黄金 USD/金衡盎司\nFUEL：地区燃油市场报价\n\n说明：燃油接口没有独立官方指导价字段，因此 MMI 不会伪造官方价。"),
-            "en": ("ℹ️ MMI data notes\n\nData service: SetLive API\nQuote source: shown as returned by the API. If source=feed, the upstream provider is not disclosed.\nCache: saved to Google Drive. Ordinary user clicks and conversions read the cache only.\nFree-tier guard: at most 400 REST API requests/month for this bot.\n\nFX: provider buy / sell rates\nGOLD: Myanmar local gold quotes\nXAU: international gold in USD per troy ounce\nFUEL: regional fuel market quotes\n\nThe fuel API does not provide a separate official-guidance-price field, so MMI will not invent one."),
-            "my": ("ℹ️ MMI ဒေတာအချက်အလက်\n\nဒေတာဝန်ဆောင်မှု：SetLive API\nဈေးနှုန်းရင်းမြစ်：API မှ ပြန်ပေးသော အချက်အလက်အတိုင်း ဖော်ပြပါသည်။ source=feed ဖြစ်ပါက မူရင်းရင်းမြစ်ကို မဖော်ပြထားပါ။\nCache：Google Drive တွင် သိမ်းဆည်းထားပြီး ပုံမှန်အသုံးပြုသူ၏ မေးမြန်းမှုသည် Cache ကိုသာ ဖတ်ပါသည်။\nအခမဲ့အစီအစဉ် ကာကွယ်မှု：ဤ bot မှ REST API ကို တစ်လလျှင် အများဆုံး ၄၀၀ ကြိမ်သာ ခေါ်ဆိုပါသည်။\n\nFX：ဝယ်ဈေး / ရောင်းဈေး\nGOLD：မြန်မာ့ရွှေဈေး\nXAU：တစ်ထရွိုင်အောင်စလျှင် USD ဖြင့် ကမ္ဘာ့ရွှေဈေး\nFUEL：ဒေသအလိုက် လောင်စာဆီဈေး\n\nလောင်စာ API တွင် သီးခြားတရားဝင်ညွှန်ကြားဈေး မပါဝင်သောကြောင့် MMI မှ မခန့်မှန်းဖန်တီးပါ။"),
-            "th": ("ℹ️ ข้อมูล MMI\n\nบริการข้อมูล: SetLive API\nการเก็บข้อมูล: ระบบเบื้องหลังดึงข้อมูลวันละครั้งและบันทึกใน Google Drive\nการค้นหาและคำนวณทั่วไป: อ่านแคชเท่านั้น; ระบบเบื้องหลังอัปเดตวันละครั้ง\nขีดจำกัด API: สูงสุด 400 คำขอต่อเดือน และเว้นระยะระหว่างคำขอ API อย่างน้อย 24 ชั่วโมง\n\nFX: อัตราซื้อ/ขาย\nGOLD: ราคาทองคำเมียนมา\nXAU: ราคาทองคำโลกเป็น USD ต่อทรอยออนซ์\nFUEL: ราคาน้ำมันรายพื้นที่\n\nAPI น้ำมันไม่มีช่องราคาประกาศทางการแยกต่างหาก MMI จะไม่สร้างราคาขึ้นเอง"),
+            "zh": ("ℹ️ MMI 数据说明\n\n数据来源：SetLive 公共网页 HTML\n自动更新：每隔 2 小时抓取网页并同步 Google Drive / 本地缓存\nREST API：已完全禁用；行情抓取不会调用 SetLive REST API，也不会消耗其 API 请求额度\n报价来源：以网页实际提供的报价字段为准；若 source=feed，上游报价方未披露\n普通用户查询与换算：只读取缓存，不触发网页抓取\n\nFX：报价方买入 / 卖出\nGOLD：缅甸本地黄金报价\nXAU：国际黄金 USD/金衡盎司\nFUEL：地区燃油市场报价\n\n说明：SetLive 网页没有独立官方燃油指导价字段，因此 MMI 不会伪造官方价。"),
+            "en": ("ℹ️ MMI data notes\n\nData source: SetLive public HTML pages\nAutomatic refresh: HTML pages are fetched every 2 hours and synced to the Google Drive/local cache\nREST API: fully disabled; market refreshes do not call the SetLive REST API or use its API request quota\nQuote source: shown as provided by the web page. If source=feed, the upstream provider is not disclosed\nOrdinary user queries and conversions: cache-only; they do not trigger scraping\n\nFX: provider buy / sell rates\nGOLD: Myanmar local gold quotes\nXAU: international gold in USD per troy ounce\nFUEL: regional fuel market quotes\n\nThe SetLive pages do not provide a separate official fuel guidance price, so MMI will not invent one."),
+            "my": ("ℹ️ MMI ဒေတာအချက်အလက်\n\nဒေတာရင်းမြစ်：SetLive အများပြည်သူကြည့်ရှုနိုင်သော HTML ဝဘ်စာမျက်နှာများ\nအလိုအလျောက်အပ်ဒိတ်：၂ နာရီတိုင်း HTML စာမျက်နှာများကို ဖတ်ယူပြီး Google Drive / local cache သို့ သိမ်းဆည်းပါသည်။\nREST API：လုံးဝပိတ်ထားပါသည်။ ဈေးနှုန်းအပ်ဒိတ်လုပ်ရာတွင် SetLive REST API ကို မခေါ်ပါ၊ API quota မသုံးပါ။\nပုံမှန်အသုံးပြုသူမေးမြန်းမှုများ：cache ကိုသာ ဖတ်ရှုပါသည်။\n\nFX：ဝယ်ဈေး / ရောင်းဈေး\nGOLD：မြန်မာ့ရွှေဈေး\nXAU：တစ်ထရွိုင်အောင်စလျှင် USD ဖြင့် ကမ္ဘာ့ရွှေဈေး\nFUEL：ဒေသအလိုက် လောင်စာဆီဈေး\n\nSetLive ဝဘ်စာမျက်နှာတွင် သီးခြားတရားဝင်လောင်စာညွှန်ကြားဈေး မပါဝင်ပါ။"),
+            "th": ("ℹ️ ข้อมูล MMI\n\nแหล่งข้อมูล: หน้าเว็บ HTML สาธารณะของ SetLive\nอัปเดตอัตโนมัติ: ดึงหน้า HTML และซิงก์เข้าแคชทุก 2 ชั่วโมง\nREST API: ปิดใช้งานทั้งหมด การอัปเดตราคาไม่เรียก SetLive REST API และไม่ใช้โควตาคำขอ API\nคำถามและการคำนวณทั่วไป: อ่านจากแคชเท่านั้น ไม่เริ่มการดึงข้อมูล\n\nFX: อัตราซื้อ/ขาย\nGOLD: ราคาทองคำเมียนมา\nXAU: ราคาทองคำโลกเป็น USD ต่อทรอยออนซ์\nFUEL: ราคาน้ำมันรายพื้นที่\n\nหน้าเว็บ SetLive ไม่มีราคาน้ำมันแนะนำอย่างเป็นทางการแยกต่างหาก MMI จะไม่สร้างราคาขึ้นเอง"),
         }.get(lang, "MMI / SetLive data notes")
         await edit_or_send(query, about, InlineKeyboardMarkup([[button(ui_text(lang, "home"), "home")]]))
 
@@ -6788,10 +7098,10 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     async def _run_help():
         lang = get_ui_language(update.effective_user.id)
         help_text = {
-            "zh": "MMI 使用说明\n\n/start - 选择语言\n/help - 查看帮助\n\n支持外汇、缅甸黄金、国际黄金、地区燃油查询，以及中文、缅甸语、英语和泰语的金额换算与媒体理解。行情查询读取 Google Drive 缓存；后台每日定时扫描 SetLive 网页 HTML（9 地区燃油、缅甸黄金、国际黄金及 USD）并热同步缓存，同时 SetLive REST API 每日自动采集一次，受每月 400 次安全预算与 24 小时请求间隔限制。",
-            "my": "MMI အသုံးပြုနည်း\n\n/start - ဘာသာစကားရွေးရန်\n/help - အကူအညီ\n\nငွေလဲနှုန်း၊ မြန်မာရွှေ၊ ကမ္ဘာ့ရွှေ၊ ဒေသအလိုက် လောင်စာဆီဈေးနှင့် ဘာသာစကားလေးမျိုးဖြင့် ငွေတွက်ချက်ခြင်း၊ မီဒီယာနားလည်ခြင်းကို ပံ့ပိုးပါသည်။ ဈေးကွက်မေးမြန်းမှုများသည် Google Drive cache ကိုဖတ်ပြီး နောက်ခံစနစ်မှ SetLive HTML (ဒေသ ၉ ခု လောင်စာဆီ၊ ရွှေ၊ ကမ္ဘာ့ရွှေနှင့် USD) ကို နေ့စဉ် parse လုပ်၍ cache သို့ ထည့်သွင်းပါသည်။",
-            "en": "MMI help\n\n/start - Choose language\n/help - Show help\n\nMMI supports FX, Myanmar gold, world gold, regional fuel, four-language conversions and media understanding. Market queries read the Google Drive cache. The background system scans SetLive HTML pages daily (9 petrol regions, Myanmar gold, world gold and USD) and hot-syncs the cache; REST API calls remain capped at 400/month with a 24-hour minimum request gap.",
-            "th": "วิธีใช้ MMI\n\n/start - เลือกภาษา\n/help - ดูวิธีใช้\n\nMMI รองรับอัตราแลกเปลี่ยน ทองคำเมียนมา ทองคำโลก ราคาน้ำมันรายพื้นที่ การคำนวณสี่ภาษา และการทำความเข้าใจสื่อ การค้นหาตลาดอ่านจาก Google Drive cache ระบบเบื้องหลังสแกนหน้าเว็บ HTML ของ SetLive ทุกวัน (น้ำมัน 9 พื้นที่ ทองเมียนมา ทองโลก และ USD) เพื่อซิงค์ลงแคช และจำกัดการเรียก REST API ไม่เกิน 400 ครั้ง/เดือน โดยเว้นระยะอย่างน้อย 24 ชั่วโมง",
+            "zh": "MMI 使用说明\n\n/start - 选择语言\n/help - 查看帮助\n\n支持外汇、缅甸黄金、国际黄金、地区燃油查询，以及中文、缅甸语、英语和泰语的金额换算与媒体理解。行情查询读取 Google Drive 缓存；后台每隔 2 小时抓取 SetLive 公共网页 HTML（9 地区燃油、缅甸黄金、国际黄金及 21 种货币）并同步缓存。SetLive REST API 已禁用，不会调用 REST API。",
+            "my": "MMI အသုံးပြုနည်း\n\n/start - ဘာသာစကားရွေးရန်\n/help - အကူအညီ\n\nငွေလဲနှုန်း၊ မြန်မာရွှေ၊ ကမ္ဘာ့ရွှေ၊ ဒေသအလိုက် လောင်စာဆီဈေးနှင့် ဘာသာစကားလေးမျိုးဖြင့် ငွေတွက်ချက်ခြင်း၊ မီဒီယာနားလည်ခြင်းကို ပံ့ပိုးပါသည်။ ဈေးကွက်မေးမြန်းမှုများသည် Google Drive cache ကိုဖတ်ပြီး နောက်ခံစနစ်မှ SetLive အများပြည်သူ HTML စာမျက်နှာများကို ၂ နာရီတိုင်း ဖတ်ယူ၍ cache သို့ ထည့်သွင်းပါသည်။ REST API ကို ပိတ်ထားပြီး မခေါ်ဆိုပါ။",
+            "en": "MMI help\n\n/start - Choose language\n/help - Show help\n\nMMI supports FX, Myanmar gold, world gold, regional fuel, four-language conversions and media understanding. Market queries read the Google Drive cache. The background system scans SetLive public HTML pages every 2 hours (9 petrol regions, Myanmar gold, world gold and the 21-currency table) and syncs the cache. The SetLive REST API is disabled and is not called.",
+            "th": "วิธีใช้ MMI\n\n/start - เลือกภาษา\n/help - ดูวิธีใช้\n\nMMI รองรับอัตราแลกเปลี่ยน ทองคำเมียนมา ทองคำโลก ราคาน้ำมันรายพื้นที่ การคำนวณสี่ภาษา และการทำความเข้าใจสื่อ การค้นหาตลาดอ่านจาก Google Drive cache ระบบเบื้องหลังดึงหน้าเว็บ HTML สาธารณะของ SetLive ทุก 2 ชั่วโมง (น้ำมัน 9 พื้นที่ ทองเมียนมา ทองโลก และตาราง 21 สกุลเงิน) เพื่อซิงก์ลงแคช โดยปิดใช้งานและไม่เรียก REST API",
         }[lang]
         await update.effective_message.reply_text(help_text)
     if user is None:
@@ -6811,7 +7121,7 @@ async def post_init(application):
     except Exception as exc:
         logger.warning("自动设置 Telegram 命令菜单失败，可在 BotFather 的 /setcommands 手动设置：%s", exc)
 
-    # SetLive 网络请求仅由后台每日采集器发起；Telegram 用户查询只读取 Google Drive 缓存。
+    # SetLive 市场更新只抓取公共 HTML，每 2 小时同步；REST API 完全禁用，用户查询只读取缓存。
 
 
 # =====================================================================
@@ -7670,9 +7980,9 @@ async def _currency_value_ranking(message, text, lang, reply_prefix=None):
     await send_market_answer(message, text, "\n".join(lines), reply_prefix, include_promo=True)
 
 
-# ---------- Background collector: daily integrated snapshot and oldest-region rotation ----------
+# ---------- Legacy REST API collector helpers (disabled in this HTML-only build) ----------
 def _core_market_cache_missing_keys():
-    """A single USD HTML quote is not a complete FX table; retain API fallback for other currencies."""
+    """Check whether HTML cache includes full FX coverage; missing data waits for the next HTML crawl."""
     with CACHE_LOCK:
         missing = [k for k in ("currency:all", "gold:all", "gold:world")
                    if not CACHE.get(k) or CACHE[k].get("payload") is None]
@@ -7777,38 +8087,44 @@ async def market_refresh_loop():
 
 
 async def _startup_cache_prime():
-    """Import supplied fuel/gold/world-gold/USD HTML once/day, then warm only genuinely missing market data if API budget permits."""
+    """启动时导入 HTML 缓存；HTML-only 模式绝不调用 SetLive REST API。"""
     await asyncio.to_thread(cleanup_inactive_histories)
     try:
         source_result = await asyncio.to_thread(_run_user_html_source_import_if_due)
         if source_result.get("status") == "imported":
-            logger.info("Startup user HTML market-source import: %s", source_result)
+            logger.info("Startup HTML market-source import: %s", source_result)
+        elif source_result.get("status") == "not_due":
+            logger.info(
+                "Startup HTML import not due; next scan in %.1f minutes",
+                float(source_result.get("wait_seconds", 0) or 0) / 60.0,
+            )
     except Exception:
-        logger.exception("Startup import of user-supplied HTML snapshots failed")
-    if not DRIVE_PERSISTENT:
-        logger.warning("Startup cache prime skipped: SetLive persistent monthly usage file is unavailable")
-        return
+        logger.exception("Startup import of SetLive HTML market sources failed; periodic HTML retry remains active")
+
+    # If persisted cache is absent/incomplete, allow one immediate HTML-only repair.
     missing = _core_market_cache_missing_keys()
-    if not missing:
-        logger.info("Startup cache ready: currency, Myanmar gold and world gold snapshots are present")
-        return
-    # A restart or missing cache entry must not bypass the once-per-24-hour policy.
-    usage = await asyncio.to_thread(_get_setlive_usage)
-    wait = _seconds_until_next_market_refresh(usage)
-    if wait > 0:
-        logger.warning(
-            "Startup cache prime skipped: daily SetLive refresh is not due for another %.1f hours; missing=%s",
-            wait / 3600.0, ",".join(missing),
-        )
-        return
-    try:
-        await asyncio.to_thread(_run_market_refresh_cycle)
-    except Exception:
-        logger.exception("Cold-start integrated snapshot failed")
+    if missing:
+        try:
+            repair_result = await asyncio.to_thread(
+                _run_user_html_source_import_if_due,
+                force=True,
+                allow_network=ENABLE_SETLIVE_HTML_WEB_FETCH,
+            )
+            logger.info("Startup HTML-only cache repair: missing_before=%s result=%s", missing, repair_result)
+        except Exception:
+            logger.exception("Startup HTML-only cache repair failed; no REST API fallback will be attempted")
+
     with CACHE_LOCK:
-        ready = [k for k in ("currency:all", "gold:all", "gold:world") if CACHE.get(k) and CACHE[k].get("payload") is not None]
-        still_missing = [k for k in ("currency:all", "gold:all", "gold:world") if k not in ready]
-    logger.info("Startup cache readiness: ready=%s missing=%s", ready, still_missing)
+        ready = [
+            key for key in ("currency:all", "gold:all", "gold:world")
+            if CACHE.get(key) and CACHE[key].get("payload") is not None
+        ]
+        still_missing = [key for key in ("currency:all", "gold:all", "gold:world") if key not in ready]
+    logger.info(
+        "Startup HTML cache readiness: ready=%s missing=%s REST_API=disabled",
+        ready, still_missing,
+    )
+
 
 
 # ---------- Video model concurrency / model fallback ----------
@@ -8017,11 +8333,11 @@ async def run_bot():
     application.add_handler(MessageHandler(filters.ChatType.PRIVATE & (filters.VOICE | filters.AUDIO | filters.Document.AUDIO), handle_audio))
     application.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND, chat))
 
-    logger.info("MMI starting | build=%s | cache=%s | SetLive=%s/month cap | collector interval=%ss", MMI_BUILD_ID, DATA_DIR, SETLIVE_MONTHLY_SAFETY_CAP, MARKET_REFRESH_INTERVAL_SECONDS)
+    logger.info("MMI starting | build=%s | cache=%s | HTML interval=%ss (%.1fh) | SetLive REST API=disabled", MMI_BUILD_ID, DATA_DIR, SOURCE_HTML_IMPORT_INTERVAL_SECONDS, SOURCE_HTML_IMPORT_INTERVAL_SECONDS / 3600.0)
     logger.info("Model configuration | Gemini video candidates=%s | Groq vision candidates=%s", GEMINI_VIDEO_MODELS, [GROQ_VISION_MODEL] + GROQ_VISION_FALLBACK_MODELS)
-    market_task = None
     cleanup_task = None
     source_import_task = None
+    drive_sync_task = None
     try:
         await application.initialize()
         await post_init(application)
@@ -8030,7 +8346,12 @@ async def run_bot():
             drop_pending_updates=True, allowed_updates=Update.ALL_TYPES,
             error_callback=_mmi_polling_error_callback,
         )
-        market_task = _register_background_task(asyncio.create_task(market_refresh_loop(), name="mmi-setlive-market-cache"))
+        if MMI_REMOTE_DRIVE_ENABLED and DRIVE_PERSISTENT:
+            # First sync immediately; then run non-blocking periodic sync in a worker thread.
+            await asyncio.to_thread(_mmi_drive_sync_once, False)
+            drive_sync_task = _register_background_task(asyncio.create_task(mmi_drive_sync_loop(), name="mmi-google-drive-bridge-sync"))
+        # Intentionally do not start market_refresh_loop(): it is the legacy REST API collector.
+        # The 2-hour HTML-only importer below is the sole automatic market refresh path.
         cleanup_task = _register_background_task(asyncio.create_task(inactive_history_cleanup_loop(), name="mmi-inactive-history-cleanup"))
         source_import_task = _register_background_task(asyncio.create_task(user_html_source_import_loop(), name="mmi-user-html-source-import"))
         bot_info = await application.bot.get_me()
@@ -8043,6 +8364,11 @@ async def run_bot():
             await asyncio.to_thread(flush_profiles)
         except Exception:
             logger.exception("Final profile flush failed")
+        if MMI_REMOTE_DRIVE_ENABLED:
+            try:
+                await asyncio.to_thread(_mmi_drive_sync_once, True)
+            except Exception:
+                logger.exception("Final MMI Drive bridge sync failed; local data remains in the runtime filesystem")
         try:
             if application.updater and application.updater.running:
                 await application.updater.stop()
@@ -8834,11 +9160,11 @@ def run_mmi_r24_user_html_source_tests():
     check("all supplied quotes use MMK per litre", all(x["series"].get("quote_currency") == "MMK" and x["series"].get("unit") == "litre" for r in rows for x in r["items"]))
     check("each supplied quote time is retained", all(x["quote"].get("recorded_at") for r in rows for x in r["items"]))
     check("source HTML parser rejects empty/non-HTML input", _source_parser_rejects_invalid_input())
-    check("source importer cadence is exactly 24 hours", SOURCE_HTML_IMPORT_INTERVAL_SECONDS == 24 * 60 * 60)
+    check("source importer cadence is exactly 2 hours", SOURCE_HTML_IMPORT_INTERVAL_SECONDS == 2 * 60 * 60)
     check("first source import is immediately due", _source_import_wait_seconds({}, now_ts=100000) == 0)
-    check("source import waits for the full day", _source_import_wait_seconds({"last_import_at": 1000}, now_ts=1000 + 23 * 3600) == 3600)
-    check("source import becomes due after 24 hours", _source_import_wait_seconds({"last_import_at": 1000}, now_ts=1000 + 24 * 3600) == 0)
-    check("corrupt source-import timestamp fails closed", _source_import_wait_seconds({"last_import_at": "bad"}, now_ts=1000) == 24 * 60 * 60)
+    check("source import waits for the 2-hour interval", _source_import_wait_seconds({"last_import_at": 1000}, now_ts=1000 + 3600) == 3600)
+    check("source import becomes due after 2 hours", _source_import_wait_seconds({"last_import_at": 1000}, now_ts=1000 + 2 * 3600) == 0)
+    check("corrupt source-import timestamp fails closed", _source_import_wait_seconds({"last_import_at": "bad"}, now_ts=1000) == 2 * 60 * 60)
 
     original_cache = CACHE
     original_cache_file = CACHE_FILE
